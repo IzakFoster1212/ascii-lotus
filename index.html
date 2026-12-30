@@ -1,0 +1,555 @@
+<!doctype html>
+<!--
+  ASCII Lotus — original by MilkyLena (https://github.com/milkylena/ascii-lotus), MIT License.
+
+MIT License
+
+Copyright (c) 2026 MilkyLena
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+-->
+
+<!--
+  ASCII Lotus — a 3D lotus drawn with ASCII characters, by milkylena.
+  Original: https://github.com/milkylena/ascii-lotus
+  Live demo: https://milkylena.github.io/ascii-lotus/
+  Licensed under the MIT License; see LICENSE in this folder.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#050307">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="🪷">
+<title>🪷 ascii lotus</title>
+<!-- Official Telegram Mini App SDK, saved next to this file for reliability. -->
+<script src="telegram-web-app.js"></script>
+<style>
+  html, body { margin: 0; height: 100%; background: #050307; overflow: hidden; overscroll-behavior: none; touch-action: manipulation; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+  body { -webkit-tap-highlight-color: transparent; cursor: pointer; }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; height: 100dvh; display: block; }
+  #glow { filter: blur(7px) saturate(1.4); opacity: 0.75; mix-blend-mode: screen; pointer-events: none; }
+  #hint {
+    position: fixed; bottom: max(18px, env(safe-area-inset-bottom)); left: 0; right: 0; text-align: center;
+    font: 12px ui-monospace, Menlo, Consolas, monospace; color: #6b5d70; letter-spacing: 0.2em;
+    opacity: 0; transition: opacity 2s ease; pointer-events: none;
+  }
+  #hint.on { opacity: 0.8; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<canvas id="glow"></canvas>
+<div id="hint">tap to make it bloom again</div>
+<script>
+(function (root) {
+  "use strict";
+  const RAMP = " .,:;-=+*x%#@";
+  const TAU = Math.PI * 2;
+  const clamp = (x, a, b) => (x < a ? a : x > b ? b : x);
+  const ease = (x) => { x = clamp(x, 0, 1); return x * x * (3 - 2 * x); };
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const seg = (t, a, b) => ease((t - a) / (b - a));
+  const LIGHT = (() => { const l = [-0.35, 1, 0.45], n = Math.hypot(...l); return l.map((c) => c / n); })();
+
+  function hash(n) { const s = Math.sin(n * 127.1) * 43758.5453; return s - Math.floor(s); }
+
+  const PADS = [];
+  for (let i = 0; i < 8; i++) {
+    const a = (i / 8) * TAU + hash(i + 1) * 0.6;
+    const r = 3.3 + hash(i + 11) * 2.2;
+    PADS.push({ x: Math.cos(a) * r, z: Math.sin(a) * r, R: 0.65 + hash(i + 21) * 0.55, rot: hash(i + 31) * TAU, spin: (hash(i + 41) - 0.5) * 0.25 });
+  }
+  const SPARKS = [];
+  for (let i = 0; i < 380; i++) {
+    const a = hash(i + 101) * TAU, e = (hash(i + 201) - 0.3) * 2.2, r = 2.5 + hash(i + 301) * 3;
+    SPARKS.push({ a, e, r, s: 0.5 + hash(i + 401) * 1.2, d: hash(i + 501) * 0.6 });
+  }
+  const LAYERS = [
+    { n: 12, L: 2.1, W: 0.5, open: 1.32, off: 0.0, r0: 0.22 },
+    { n: 10, L: 1.8, W: 0.46, open: 1.0, off: 0.31, r0: 0.17 },
+    { n: 8, L: 1.45, W: 0.4, open: 0.62, off: 0.12, r0: 0.12 },
+  ];
+
+  function makeRenderer() {
+    let cols = 0, rows = 0, z, ch, col;
+    const st = { cols: 0, rows: 0 };
+
+    function resize(c, r) {
+      cols = c; rows = r; st.cols = c; st.rows = r;
+      z = new Float32Array(c * r); ch = new Uint8Array(c * r); col = new Uint32Array(c * r);
+      st.ch = ch; st.col = col;
+    }
+
+    let cy0, sy0, cp, sp, D, tx, ty, tz, F, halfW, halfH, cellW, cellH, scatter, pid;
+    let reflect = false, inRefl = false, T = 0;
+
+    function plot(x, y, zz, b, r, g, bl, chOverride) {
+      if (reflect && !inRefl && y > 0) {
+        inRefl = true;
+        const f = Math.max(0, 1 - y * 0.26);
+        plot(x + Math.sin(y * 9 + T * 2.4) * 0.05, -y, zz + Math.sin(x * 7 + T * 1.7) * 0.03,
+          b * 0.85 * f, r * 0.6 * f + 12, g * 0.62 * f + 22, bl * 0.85 * f + 50, chOverride);
+        inRefl = false;
+      }
+      pid++;
+      if (scatter > 0) {
+        const h1 = hash(pid * 0.37), h2 = hash(pid * 0.71 + 3), h3 = hash(pid * 1.13 + 7);
+        if (h1 < scatter * 0.55) return;
+        const k = scatter * scatter * 4;
+        x += (h2 - 0.5) * k * 2; y += h3 * k * 1.2 + scatter * 0.6; zz += (h1 - 0.5) * k * 2;
+      }
+      x -= tx; y -= ty; zz -= tz;
+      const x1 = cy0 * x - sy0 * zz, z1 = sy0 * x + cy0 * zz;
+      const y2 = cp * y + sp * z1, z2 = -sp * y + cp * z1 + D;
+      if (z2 < 0.3) return;
+      const sx = (halfW + (x1 * F) / z2) / cellW, syy = (halfH - (y2 * F) / z2) / cellH;
+      const ci = sx | 0, ri = syy | 0;
+      if (sx < 0 || syy < 0 || ci >= cols || ri >= rows) return;
+      const idx = ri * cols + ci;
+      if (z[idx] !== 0 && z[idx] <= z2) return;
+      z[idx] = z2;
+      b = clamp(b, 0, 1);
+      ch[idx] = chOverride || 1 + Math.min(RAMP.length - 2, (Math.pow(b, 1.6) * (RAMP.length - 1)) | 0);
+      const m = 0.62 + 0.38 * b;
+      col[idx] = (((r * m) | 0) << 16) | (((g * m) | 0) << 8) | ((bl * m) | 0);
+    }
+
+    function shade(nx, ny, nz) {
+      const n = Math.hypot(nx, ny, nz) || 1;
+      return 0.3 + 0.7 * Math.abs((nx * LIGHT[0] + ny * LIGHT[1] + nz * LIGHT[2]) / n);
+    }
+
+    function petal(bx, by, bz, phi, theta, L, W, curl, density, pinkBase, green) {
+      const cph = Math.cos(phi), sph = Math.sin(phi);
+      const ax = -sph, az = cph;
+      const NU = Math.max(10, (34 * density) | 0), NV = Math.max(6, (20 * density) | 0);
+      for (let i = 0; i <= NU; i++) {
+        const u = i / NU;
+        const th = theta - curl * u * u;
+        const st2 = Math.sin(th), ct = Math.cos(th);
+        const dx = st2 * cph, dy = ct, dz = st2 * sph;
+        const nx0 = dy * az, ny0 = dz * ax - dx * az, nz0 = -dy * ax;
+        const thm = theta - curl * u * u * 0.5;
+        const sx = bx + L * u * Math.sin(thm) * cph, sy = by + L * u * Math.cos(thm), sz = bz + L * u * Math.sin(thm) * sph;
+        const w = W * Math.pow(Math.sin(Math.PI * Math.pow(u, 0.62)), 1.25);
+        for (let j = 0; j <= NV; j++) {
+          const v = (j / NV) * 2 - 1;
+          const cup = 0.32 * W * v * v * Math.sin(Math.PI * u);
+          const px = sx + ax * w * v + nx0 * cup, py = sy + ny0 * cup, pz = sz + az * w * v + nz0 * cup;
+          const b = shade(nx0 - ax * v * 0.7, ny0, nz0 - az * v * 0.7);
+          if (green) { plot(px, py, pz, b, 60, 205, 90); continue; }
+          const pink = clamp(pinkBase + 0.85 * Math.pow(u, 1.8) + 0.5 * Math.pow(Math.abs(v), 4), 0, 1);
+          const edge = Math.abs(v) > 0.84 || u > 0.92;
+          if (edge) plot(px, py, pz, Math.max(b, 0.8), 255, 55, 150);
+          else plot(px, py, pz, b, 255, lerp(228, 105, pink), lerp(240, 185, pink));
+        }
+      }
+    }
+
+    function frame(t, opts) {
+      const W = opts.width, H = opts.height;
+      cellW = opts.cellW; cellH = opts.cellH;
+      halfW = W / 2; halfH = H / 2;
+      z.fill(0); ch.fill(0);
+      pid = 0;
+      scatter = opts.scatter || 0;
+
+      const grow = seg(t, 2.6, 6.2);
+      const pads = seg(t, 3.2, 6.5);
+      const open = seg(t, 8.0, 13.5);
+      const view = seg(t, 8.5, 14.0);
+      const stemH = 1.35 * grow;
+      const fy = stemH - 0.15;
+
+      const yaw = 0.6 + t * 0.12;
+      cy0 = Math.cos(yaw); sy0 = Math.sin(yaw);
+      const portrait = H > W * 1.2;
+      T = t;
+      const pitch = lerp(0.18, portrait ? 0.74 : 1.22, view);
+      cp = Math.cos(pitch); sp = Math.sin(pitch);
+      D = lerp(7.2, 7.0, view);
+      const minWH = Math.min(W, H * 1.15);
+      F = portrait ? W * 1.3 : minWH * (W > H ? 1.15 : 0.95);
+      tx = 0; tz = 0; ty = lerp(lerp(0.9, Math.max(0.9, fy + 0.6), grow), portrait ? fy - 0.1 : fy + 0.35, view);
+      const sway = Math.sin(t * 0.9) * 0.04 * (1 - open * 0.6);
+
+      if (t < 3.2) {
+        const k = seg(t, 0, 2.5);
+        for (const s of SPARKS) {
+          const local = clamp((k - s.d * 0.5) / (1 - s.d * 0.5), 0, 1);
+          const r = s.r * (1 - local), a = s.a + local * 4 * s.s;
+          const x = Math.cos(a) * r, zz = Math.sin(a) * r, y = 0.25 + s.e * (1 - local) + Math.sin(t * 7 + s.a) * 0.05;
+          const fade = t > 2.5 ? 1 - (t - 2.5) / 0.7 : 1;
+          if (hash(s.a * 99 + ((t * 20) | 0)) > fade) continue;
+          plot(x, y, zz, 0.6 + 0.4 * hash(s.a + t), 255, 175, 50, local > 0.9 ? 9 : 0);
+        }
+        if (t > 2.0) for (let i = 0; i < 60; i++) {
+          const a = i * 2.4, r = 0.12 * Math.sqrt(i / 60);
+          plot(Math.cos(a) * r, 0.25 + Math.sin(i) * 0.05, Math.sin(a) * r, 1, 255, 200, 90);
+        }
+      }
+
+      for (const t0 of [2.5, 3.1, 3.8, 9.0, 9.8]) {
+        const dt = t - t0;
+        if (dt < 0 || dt > 4) continue;
+        const R = 0.3 + dt * 1.25, fade = 1 - dt / 4;
+        const N = (90 + R * 40) | 0;
+        for (let i = 0; i < N; i++) {
+          if (hash(i * 3.3 + t0) > fade + 0.15) continue;
+          const a = (i / N) * TAU;
+          plot(Math.cos(a) * R, 0.01, Math.sin(a) * R, 0.5 + fade * 0.5, 80, 200, 255, i % 3 ? 0 : 10);
+        }
+      }
+
+      if (pads > 0) {
+        for (const p of PADS) {
+          const R = p.R * pads, rot = p.rot + t * p.spin;
+          const bob = Math.sin(t * 1.3 + p.rot) * 0.02;
+          const NR = 12, NA = 54;
+          for (let i = 1; i <= NR; i++) {
+            const r = (i / NR) * R;
+            for (let j = 0; j < NA; j++) {
+              const a = (j / NA) * TAU;
+              if (a < 0.42) continue;
+              const vein = Math.abs(((a * 8 / TAU) % 1) - 0.5) < 0.06;
+              const x = p.x + Math.cos(a + rot) * r, zz = p.z + Math.sin(a + rot) * r;
+              const b = vein ? 0.45 : 0.7 + 0.3 * (i / NR);
+              plot(x, 0.02 + bob + r * r * 0.02, zz, b, 40, 235, 85);
+            }
+          }
+        }
+      }
+
+      reflect = true;
+      if (grow > 0) {
+        for (let i = 0; i <= 30; i++) {
+          const y = (i / 30) * stemH;
+          for (let j = 0; j < 10; j++) {
+            const a = (j / 10) * TAU;
+            plot(Math.cos(a) * 0.07 + sway * y, y, Math.sin(a) * 0.07, shade(Math.cos(a), 0, Math.sin(a)), 50, 190, 70);
+          }
+        }
+        const bx = sway * stemH, by = fy, bz = 0;
+        const size = lerp(0.35, 1, ease(grow * 1.1)) * lerp(0.75, 1, open);
+        for (let i = 0; i < 5; i++)
+          petal(bx, by - 0.05, bz, (i / 5) * TAU + 0.3, lerp(0.55, 1.75, open), 0.75 * size, 0.32 * size, 0, 0.6, 0, true);
+        LAYERS.forEach((ly, li) => {
+          for (let i = 0; i < ly.n; i++) {
+            const phi = (i / ly.n) * TAU + ly.off + t * 0.05;
+            const closed = 0.5 - li * 0.08;
+            const th = lerp(closed, ly.open, open) + Math.sin(t * 1.1 + i) * 0.015;
+            const curl = lerp(0.95 - li * 0.1, li === 0 ? 0.55 : 0.35, open);
+            const r0 = ly.r0 * lerp(0.6, 1, open);
+            petal(bx + Math.cos(phi) * r0, by + li * 0.04, bz + Math.sin(phi) * r0, phi, th,
+              ly.L * size, ly.W * size * lerp(0.75, 1, open), curl, 1 - li * 0.15, li === 2 ? -0.1 : 0, false);
+          }
+        });
+        if (open > 0.3) {
+          const o = seg(open, 0.3, 1);
+          for (let i = 0; i < 260; i++) {
+            const a = i * 2.39996, r = 0.34 * Math.sqrt(i / 260) * o;
+            const dome = 0.08 * (1 - (r / 0.34) ** 2);
+            plot(bx + Math.cos(a) * r, by + 0.42 + dome, bz + Math.sin(a) * r, 0.85 + 0.15 * hash(i), 255, 222, 40, i % 9 === 0 ? 10 : 0);
+          }
+          for (let i = 0; i < 40; i++) {
+            const a = (i / 40) * TAU;
+            for (let k = 0; k < 6; k++) {
+              const r = 0.36 + k * 0.025 * o, y = by + 0.3 + k * 0.035;
+              plot(bx + Math.cos(a) * r, y, bz + Math.sin(a) * r, 0.9, 255, 170, 40);
+            }
+          }
+        }
+      }
+      reflect = false;
+      return st;
+    }
+
+    return { resize, frame, RAMP };
+  }
+
+  root.Lotus = { makeRenderer, RAMP };
+  if (typeof module !== "undefined") module.exports = root.Lotus;
+})(typeof window !== "undefined" ? window : globalThis);
+
+</script>
+<script>
+(() => {
+  const TEXT = ["I LOVE", "YOU"];
+  const T_MORPH = 19;
+  const MORPH_DUR = 3.2;
+
+  // Telegram Mini App integration. The SDK defines window.Telegram even in a
+  // regular browser, so only call Telegram APIs when launched inside Telegram.
+  const tg = window.Telegram && window.Telegram.WebApp;
+  const inTelegram = !!(tg && tg.platform && tg.platform !== "unknown");
+  if (inTelegram) {
+    try {
+      tg.ready();
+      tg.expand();
+      if (typeof tg.setHeaderColor === "function") tg.setHeaderColor("#050307");
+      if (typeof tg.setBackgroundColor === "function") tg.setBackgroundColor("#050307");
+    } catch (e) {}
+  }
+
+  const RAMP = Lotus.RAMP;
+  const c = document.getElementById("c"), g = document.getElementById("glow");
+  const ctx = c.getContext("2d", { alpha: false }), gtx = g.getContext("2d");
+  const hint = document.getElementById("hint");
+  const r = Lotus.makeRenderer();
+  let W, H, dpr, cellW, cellH, cols, rows;
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth; H = window.innerHeight;
+    const portrait = H > W * 1.2;
+    cellW = portrait ? Math.max(4, Math.min(8, W / 86)) : Math.max(5, Math.min(10, Math.round(Math.min(W, H * 1.3) / 115)));
+    cellH = cellW * 1.55;
+    cols = Math.ceil(W / cellW); rows = Math.ceil(H / cellH);
+    c.width = W * dpr; c.height = H * dpr;
+    g.width = Math.ceil(W / 2); g.height = Math.ceil(H / 2);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.font = `${Math.round(cellH * 0.92)}px ui-monospace, "Cascadia Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace`;
+    ctx.textBaseline = "top";
+    r.resize(cols, rows);
+    makeFlies();
+    if (mode === "text" || mode === "morph") { targets = buildTargets(); parts = makeParts(snapshot.length ? snapshot : targets, true); }
+  }
+
+  function buildTargets() {
+    const off = document.createElement("canvas");
+    off.width = cols; off.height = rows;
+    const o = off.getContext("2d");
+    const aspect = cellW / cellH;
+    const lines = cols < 120 ? TEXT : [TEXT.join(" ")];
+    const longest = Math.max(...lines.map((l) => l.length));
+    const FONT = cols < 120 ? "'Arial Black', 'Helvetica Neue', Arial, sans-serif" : "Georgia, 'Times New Roman', serif";
+    o.font = "900 100px " + FONT;
+    const wRef = Math.max(...lines.map((l) => o.measureText(l).width));
+    let size = (100 * cols * (cols < 120 ? 0.94 : 0.86)) / wRef;
+    const lineH = size * 1.05 * aspect;
+    const maxH = rows * (lines.length > 1 ? 0.62 : 0.4);
+    if (lineH * lines.length > maxH) size *= maxH / (lineH * lines.length);
+    const lh = size * 1.05 * aspect;
+    o.fillStyle = "#fff";
+    o.textAlign = "center"; o.textBaseline = "middle";
+    o.font = `900 ${size}px ` + FONT;
+    lines.forEach((l, i) => {
+      o.save();
+      o.translate(cols / 2, rows / 2 + (i - (lines.length - 1) / 2) * lh);
+      o.scale(1, aspect);
+      o.fillText(l, 0, 0);
+      if (cols < 120) { o.strokeStyle = "#fff"; o.lineWidth = size * 0.07; o.lineJoin = "round"; o.strokeText(l, 0, 0); }
+      o.restore();
+    });
+    const d = o.getImageData(0, 0, cols, rows).data, out = [];
+    for (let y = 0; y < rows; y++)
+      for (let x = 0; x < cols; x++) {
+        const a = d[(y * cols + x) * 4 + 3];
+        if (a > 90) {
+          const k = x / cols;
+          const col = [255, Math.round(70 + 150 * k), Math.round(160 + 70 * k)];
+          out.push({ x, y, ch: a > 230 ? 12 : 10, col });
+        }
+      }
+    return out;
+  }
+
+  let mode = "scene", snapshot = [], targets = [], parts = [], morphStart = 0, scatterStart = 0;
+
+  function takeSnapshot(st) {
+    const out = [];
+    for (let i = 0; i < st.ch.length; i++) {
+      if (!st.ch[i]) continue;
+      const v = st.col[i];
+      out.push({ x: i % cols, y: (i / cols) | 0, ch: st.ch[i], col: [v >> 16 & 255, v >> 8 & 255, v & 255] });
+    }
+    return out;
+  }
+
+  function makeParts(src, settled) {
+    const cx = cols / 2, cy = rows / 2;
+    const ang = (p) => Math.atan2((p.y - cy) * 1.55, p.x - cx);
+    const S = src.slice().sort((a, b) => ang(a) - ang(b));
+    const T = targets.slice().sort((a, b) => ang(a) - ang(b));
+    const ps = [];
+    T.forEach((t, i) => {
+      const s = S[Math.floor((i * S.length) / T.length)] || t;
+      ps.push({ sx: s.x, sy: s.y, sc: s.col, sch: s.ch, t, delay: Math.random() * 0.9, arc: (Math.random() - 0.5) * 14, seed: Math.random() * 100, fly: false });
+    });
+    if (!settled && S.length > T.length) {
+      const used = new Set(); T.forEach((_, i) => used.add(Math.floor((i * S.length) / T.length)));
+      S.forEach((s, i) => { if (!used.has(i) && Math.random() < 0.6) ps.push({ sx: s.x, sy: s.y, sc: s.col, sch: s.ch, t: null, delay: Math.random() * 0.5, vx: (Math.random() - 0.5) * 30, vy: -Math.random() * 18 - 4, seed: Math.random() * 100, fly: true }); });
+    }
+    if (settled) ps.forEach((p) => { p.sx = p.t ? p.t.x : p.sx; p.sy = p.t ? p.t.y : p.sy; p.delay = 0; });
+    return ps;
+  }
+
+  const easeIO = (x) => (x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2);
+  const hex = (r, g, b) => "#" + ((1 << 24) | (r << 16) | (g << 8) | b).toString(16).slice(1);
+  const GLITTER = ".*+x%";
+
+  let beat = 0;
+  function drawParts(now) {
+    beat = mode === "text" ? heartbeat(now) : 0;
+    const tm = (now - morphStart) / 1000;
+    const sc = mode === "scatter" ? (now - scatterStart) / 1000 : 0;
+    let lastFill = "";
+    for (const p of parts) {
+      let x, y, ch, col;
+      if (p.fly) {
+        const k = Math.max(0, tm - p.delay);
+        if (k > 1.6) continue;
+        x = p.sx + p.vx * k; y = p.sy + p.vy * k + 9 * k * k;
+        const f = 1 - k / 1.6;
+        if (Math.random() > f) continue;
+        ch = GLITTER[(p.seed + tm * 20) % 5 | 0];
+        col = p.sc.map((v) => (v * f) | 0);
+      } else {
+        const k = Math.min(1, Math.max(0, (tm - p.delay) / (MORPH_DUR - 0.9)));
+        const e = easeIO(k);
+        const dx = p.t.x - p.sx, dy = p.t.y - p.sy, len = Math.hypot(dx, dy) || 1;
+        const bend = Math.sin(Math.PI * e) * p.arc;
+        x = p.sx + dx * e - (dy / len) * bend; y = p.sy + dy * e + (dx / len) * bend * 0.5;
+        if (k >= 1) {
+          const wave = 0.5 + 0.5 * Math.sin(now / 420 - p.t.x * 0.18 + p.t.y * 0.3);
+          ch = Math.random() < 0.015 ? 11 : p.t.ch;
+          const w = Math.min(1, 0.68 + 0.22 * wave + 0.3 * beat);
+          col = [p.t.col[0] * w | 0, p.t.col[1] * w | 0, p.t.col[2] * w | 0];
+          if (Math.random() < 0.004) col = [255, 245, 250];
+          ch = RAMP[ch];
+        } else {
+          ch = k > 0 && k < 0.9 ? GLITTER[(p.seed + k * 30) % 5 | 0] : RAMP[k >= 0.9 ? p.t.ch : p.sch];
+          col = [0, 1, 2].map((i) => (p.sc[i] + (p.t.col[i] - p.sc[i]) * e) | 0);
+        }
+        if (sc > 0) {
+          const a = p.seed * 6.283, sp = 25 + (p.seed % 1) * 40;
+          x += Math.cos(a) * sp * sc * sc; y += Math.sin(a) * sp * sc * sc * 0.6;
+          const f = Math.max(0, 1 - sc / 1.3);
+          if (Math.random() > f) continue;
+          col = col.map((v) => (v * f) | 0);
+        }
+      }
+      const fs = hex(col[0], col[1], col[2]);
+      if (fs !== lastFill) { ctx.fillStyle = fs; lastFill = fs; }
+      ctx.fillText(ch, x * cellW, y * cellH);
+    }
+  }
+
+  let flies = [];
+  function makeFlies() {
+    const n = Math.round(Math.min(160, (W * H) / 4200));
+    flies = Array.from({ length: n }, () => ({
+      x: Math.random() * W, y: Math.random() * H, vy: 6 + Math.random() * 16, ph: Math.random() * 6.28,
+      sp: 0.6 + Math.random() * 1.6, gold: Math.random() < 0.45, sz: Math.random(),
+    }));
+  }
+  function drawFlies(now, dt, k) {
+    if (k <= 0) return;
+    for (const f of flies) {
+      f.y -= f.vy * dt; f.x += Math.sin(now / 1000 * f.sp + f.ph) * 8 * dt;
+      if (f.y < -10) { f.y = H + 10; f.x = Math.random() * W; }
+      const tw = 0.5 + 0.5 * Math.sin(now / 1000 * f.sp * 2.3 + f.ph);
+      const a = (0.15 + 0.85 * tw) * k;
+      if (a < 0.05) continue;
+      const c = f.gold ? [255, 200, 90] : [255, 120, 190];
+      ctx.fillStyle = `rgba(${c[0]},${c[1]},${c[2]},${a.toFixed(2)})`;
+      ctx.fillText(f.sz > 0.8 ? "*" : f.sz > 0.45 ? "+" : "·", f.x, f.y);
+    }
+  }
+  function heartbeat(now) {
+    const t = (now / 1000) % 1.1;
+    const p = (x, c) => Math.exp(-((x - c) * (x - c)) / 0.0035);
+    return p(t, 0.12) + 0.6 * p(t, 0.32);
+  }
+
+  let start = performance.now(), sceneScatterAt = null;
+
+  function replay() {
+    hint.classList.remove("on");
+    if (mode === "scene") { if (sceneScatterAt === null) sceneScatterAt = performance.now(); }
+    else if (mode !== "scatter") { mode = "scatter"; scatterStart = performance.now(); }
+  }
+  window.addEventListener("pointerdown", replay);
+  window.addEventListener("keydown", (e) => { if (e.key === " " || e.key === "Enter") replay(); });
+  window.addEventListener("resize", resize);
+  if (inTelegram && typeof tg.onEvent === "function") tg.onEvent("viewportChanged", resize);
+  resize();
+
+  function restart(now) { mode = "scene"; start = now; sceneScatterAt = null; parts = []; snapshot = []; }
+
+  let prevNow = performance.now();
+  function draw(now) {
+    const dt = Math.min(0.1, (now - prevNow) / 1000); prevNow = now;
+    ctx.fillStyle = "#050307";
+    ctx.fillRect(0, 0, W, H);
+    const sceneT = (now - start) / 1000;
+    drawFlies(now, dt, mode === "scene" ? Math.min(1, Math.max(0, (sceneT - 3) / 4)) : mode === "scatter" ? 0.5 : 1);
+
+    if (mode === "scene") {
+      let t = (now - start) / 1000, scatter = 0;
+      if (sceneScatterAt !== null) {
+        scatter = Math.min(1, (now - sceneScatterAt) / 1600);
+        t = Math.max(t, 14);
+        if (scatter >= 1) { restart(now); t = 0; scatter = 0; }
+      }
+      const st = r.frame(t, { width: W, height: H, cellW, cellH, scatter });
+      if (t >= T_MORPH && sceneScatterAt === null) {
+        snapshot = takeSnapshot(st);
+        targets = buildTargets();
+        parts = makeParts(snapshot, false);
+        mode = "morph"; morphStart = now;
+        drawParts(now);
+      } else {
+        let last = -1;
+        const ch = st.ch, col = st.col;
+        for (let y = 0; y < rows; y++) {
+          const py = y * cellH, base = y * cols;
+          for (let x = 0; x < cols; x++) {
+            const i = base + x, k = ch[i];
+            if (!k) continue;
+            const v = col[i];
+            if (v !== last) { ctx.fillStyle = "#" + (v | 0x1000000).toString(16).slice(1); last = v; }
+            ctx.fillText(RAMP[k], x * cellW, py);
+          }
+        }
+      }
+    } else {
+      if (mode === "morph" && (now - morphStart) / 1000 > MORPH_DUR + 0.2) {
+        mode = "text";
+        try { navigator.vibrate && navigator.vibrate([35, 90, 35]); } catch (e) {}
+        try { inTelegram && tg.HapticFeedback && tg.HapticFeedback.impactOccurred("soft"); } catch (e) {}
+      }
+      if (mode === "text" && (now - morphStart) / 1000 > MORPH_DUR + 4) hint.classList.add("on");
+      if (mode === "scatter" && (now - scatterStart) / 1000 > 1.4) restart(now);
+      else drawParts(now);
+    }
+
+    gtx.clearRect(0, 0, g.width, g.height);
+    gtx.drawImage(c, 0, 0, g.width, g.height);
+    requestAnimationFrame(draw);
+  }
+  requestAnimationFrame(draw);
+})();
+</script>
+</body>
+</html>
